@@ -40,6 +40,8 @@ ROS 2 Parameters (tune at launch; no code changes required)
 -----------------------------------------------------------
 scan_topic              str    /scan          LaserScan input topic
 cmd_vel_topic           str    /cmd_vel       Twist output topic
+measurements_topic      str    /detections    PoseArray output topic for raw detections
+tracks_topic            str    /people_tracks PeopleTrack output topic for tracked people
 odom_topic              str    /odom          Odometry pose topic
 laser_frame             str    base_scan      Laser sensor frame id (reference only)
 odom_frame              str    odom           Odometry/world frame id (reference only)
@@ -55,15 +57,17 @@ obstacle_radius_scale   float  2.0            Uncertainty inflation factor k
 from __future__ import annotations
 
 import math
+from typing import Sequence
 
 import rclpy
 from rclpy.node import Node
-from geometry_msgs.msg import Twist
+from geometry_msgs.msg import Pose, PoseArray, PoseWithCovariance, Twist
 from nav_msgs.msg import Odometry
+from people_msgs.msg import PeopleTracks, PersonTrack
 from sensor_msgs.msg import LaserScan
 
-from .leg_detection import detect_legs
-from .tracking import KalmanTracker
+from .leg_detection import LegMeasurement, detect_legs
+from .tracking import KalmanTracker, Track
 from .controller import compute_velocity
 
 
@@ -75,6 +79,8 @@ class PeopleAvoidanceNode(Node):
         # ── Declare all tunable parameters ───────────────────────────────────
         self.declare_parameter('scan_topic',            '/scan')
         self.declare_parameter('cmd_vel_topic',         '/cmd_vel')
+        self.declare_parameter('measurements_topic',    '/detections')
+        self.declare_parameter('tracks_topic',          '/people_tracks')
         self.declare_parameter('odom_topic',            '/odom')
         self.declare_parameter('laser_frame',           'rplidar_link')
         self.declare_parameter('odom_frame',            'odom')
@@ -106,6 +112,12 @@ class PeopleAvoidanceNode(Node):
 
         # ── Publisher ─────────────────────────────────────────────────────────
         self._cmd_pub = self.create_publisher(Twist, p['cmd_vel_topic'], 10)
+        self._measurements_pub = self.create_publisher(
+            PoseArray,
+            p['measurements_topic'],
+            10,
+        )
+        self._tracks_pub = self.create_publisher(PeopleTracks, p['tracks_topic'], 10)
 
         self.get_logger().info(
             f"PeopleAvoidanceNode ready — "
@@ -136,10 +148,12 @@ class PeopleAvoidanceNode(Node):
             leg_radius=p['leg_radius'],
             max_leg_width=p['max_leg_width'],
         )
+        self._publish_measurements(measurements, scan)
 
         # ── Stage 2: Kalman tracking ──────────────────────────────────────────
         self.tracker.update(measurements)
         tracks = self.tracker.get_tracks()
+        self._publish_tracks(tracks)
 
         # ── Stage 3: avoidance control ────────────────────────────────────────
         cmd = compute_velocity(
@@ -161,10 +175,68 @@ class PeopleAvoidanceNode(Node):
 
     # ── Helper ────────────────────────────────────────────────────────────────
 
+    def _publish_measurements(
+        self,
+        measurements: Sequence[LegMeasurement],
+        scan: LaserScan,
+    ) -> None:
+        """Publish raw leg detections as a PoseArray in the laser frame."""
+        poses = PoseArray()
+        poses.header.stamp = scan.header.stamp
+        poses.header.frame_id = scan.header.frame_id or self._params()['laser_frame']
+
+        for measurement in measurements:
+            pose = Pose()
+            pose.position.x = measurement.x
+            pose.position.y = measurement.y
+            pose.position.z = 0.0
+            pose.orientation.w = 1.0
+            poses.poses.append(pose)
+
+        self._measurements_pub.publish(poses)
+
+    def _publish_tracks(self, tracks: Sequence[Track]) -> None:
+        """Publish active tracks as PeopleTrack messages in the odom frame."""
+        msg = PeopleTracks()
+
+        for track in tracks:
+            person = PersonTrack()
+            person.id = int(track.track_id)
+
+            person.pose = PoseWithCovariance()
+            person.pose.covariance = [0.0] * 36
+            person.pose.pose.position.x = float(track.m[0])
+            person.pose.pose.position.y = float(track.m[1])
+            person.pose.pose.position.z = 0.0
+            person.pose.pose.orientation.w = 1.0
+            person.pose.covariance[0] = float(track.P[0, 0])
+            person.pose.covariance[1] = float(track.P[0, 1])
+            person.pose.covariance[6] = float(track.P[1, 0])
+            person.pose.covariance[7] = float(track.P[1, 1])
+            person.pose.covariance[35] = 0.0
+
+            person.vel = PoseWithCovariance()
+            person.vel.covariance = [0.0] * 36
+            person.vel.pose.position.x = float(track.m[2])
+            person.vel.pose.position.y = float(track.m[3])
+            person.vel.pose.position.z = 0.0
+            person.vel.pose.orientation.w = 1.0
+            person.vel.covariance[0] = float(track.P[2, 2])
+            person.vel.covariance[1] = float(track.P[2, 3])
+            person.vel.covariance[6] = float(track.P[3, 2])
+            person.vel.covariance[7] = float(track.P[3, 3])
+            person.vel.covariance[35] = 0.0
+
+            msg.tracks.append(person)
+
+        self._tracks_pub.publish(msg)
+
     def _params(self) -> dict:
         return {
             'scan_topic':            self.get_parameter('scan_topic').value,
             'cmd_vel_topic':         self.get_parameter('cmd_vel_topic').value,
+            'measurements_topic':    self.get_parameter('measurements_topic').value,
+            'tracks_topic':          self.get_parameter('tracks_topic').value,
             'odom_topic':            self.get_parameter('odom_topic').value,
             'laser_frame':           self.get_parameter('laser_frame').value,
             'odom_frame':            self.get_parameter('odom_frame').value,

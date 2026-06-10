@@ -1,0 +1,10 @@
+<library path="people_rviz_plugins_pkg">
+  <class
+    name="people_rviz_plugins_pkg/PeopleTrackDisplay"
+    type="people_rviz_plugins_pkg::PeopleTrackDisplay"
+    base_class_type="rviz_common::Display">
+    <description>
+      Displays people_msgs/PeopleTracks as torso cylinders, covariance ellipses, and fixed-length velocity arrows.
+    </description>
+  </class>
+</library>

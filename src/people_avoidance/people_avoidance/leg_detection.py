@@ -101,8 +101,50 @@ def segment_scan(
                 current_segment.append(points[i])
             yield current_segment
     """
-    # TODO(student): replace this stub with the real implementation
-    return []
+    if points.shape[0] == 0:
+        return []
+
+    segments = []
+    current_segment = [points[0]]
+    for i in range(1, points.shape[0]):
+        if np.linalg.norm(points[i] - points[i-1]) > distance_threshold:
+            segments.append(np.array(current_segment))
+            current_segment = []
+        current_segment.append(points[i])
+
+    segments.append(np.array(current_segment))
+    return segments
+
+
+def circle_fit_features(segment: np.ndarray):
+    """
+    Fit a circle to a segment and return center, radius, and radial fit errors.
+    """
+    if segment.shape[0] < 3:
+        return None
+
+    x = segment[:, 0]
+    y = segment[:, 1]
+    a = np.column_stack((2.0 * x, 2.0 * y, np.ones(segment.shape[0])))
+    b = x**2 + y**2
+
+    try:
+        center_x, center_y, constant = np.linalg.lstsq(a, b, rcond=None)[0]
+    except np.linalg.LinAlgError:
+        return None
+
+    center = np.array([center_x, center_y])
+    radius_squared = constant + center_x**2 + center_y**2
+    if radius_squared <= 0.0:
+        return None
+
+    fitted_radius = np.sqrt(radius_squared)
+    radial_residuals = np.linalg.norm(segment - center, axis=1) - fitted_radius
+    epsilon = np.mean(radial_residuals**2)
+    rms_radial_error = np.sqrt(epsilon)
+    perimeter_fraction = np.mean(np.abs(radial_residuals) <= 0.02)
+
+    return center, fitted_radius, epsilon, rms_radial_error, perimeter_fraction
 
 
 # ---------------------------------------------------------------------------
@@ -140,23 +182,57 @@ def detect_legs(
     Returns:
         List of LegMeasurement.  Returns [] until students implement the body.
     """
+    # Single Leg detection #######################################33
     points = scan_to_cartesian(scan)
     if points.shape[0] == 0:
         return []
 
     segments = segment_scan(points, distance_threshold=distance_threshold)
 
-    # TODO(student): identify leg-like segments from `segments`
-    #   Hint: a segment is leg-like if its width (max distance between any two
-    #         points) is approximately 2 * leg_radius.
+    leg_centroids = []
 
-    # TODO(student): pair leg segments into person detections
-    #   Hint: compute the distance between every pair of leg-candidate centroids;
-    #         keep pairs whose distance ≤ max_leg_width.
+    for segment in segments:
+        centered_segment = segment - np.mean(segment, axis=0)
+        covariance = centered_segment.T @ centered_segment / segment.shape[0]
+        eigenvalues, eigenvectors = np.linalg.eigh(covariance)
+        eigenvalue_1 = eigenvalues[1]
+        eigenvalue_2 = eigenvalues[0]
+        principal_axis = eigenvectors[:, 1]
+        projections = segment @ principal_axis
+        width = np.max(projections) - np.min(projections)
 
-    # TODO(student): for each paired detection, create a LegMeasurement:
-    #   position = midpoint of the two leg centroids
-    #   Rxx, Ryy = range_to_midpoint ** 2 * angle_variance  (tune the constant)
-    #   Rxy = 0.0  (or derive from bearing noise if you want full R)
+        c_shape_score = 0.0
+        if eigenvalue_1 > 0.0:
+            c_shape_score = 1.0 - (eigenvalue_2 / eigenvalue_1)
 
-    return []
+        has_leg_width = width >= 0.08 and width <= 0.28
+        has_min_points = segment.shape[0] > 3
+        has_circularity = c_shape_score >= 0.4
+
+        if has_leg_width and has_min_points and has_circularity:
+            leg_centroids.append(np.mean(segment, axis=0))
+
+    # Single Leg detection #######################################33
+
+    detections = []
+    sigma = 0.05
+
+    for i in range(len(leg_centroids)):
+        for j in range(i + 1, len(leg_centroids)):
+            leg_distance = np.linalg.norm(leg_centroids[i] - leg_centroids[j])
+            if leg_distance > 2*max_leg_width:
+                continue
+
+            person = (leg_centroids[i] + leg_centroids[j]) / 2.0
+            range_to_person = np.linalg.norm(person)
+            variance = max((sigma * range_to_person) ** 2, 1e-4)
+
+            detections.append(LegMeasurement(
+                x=float(person[0]),
+                y=float(person[1]),
+                Rxx=float(variance),
+                Rxy=0.0,
+                Ryy=float(variance),
+            ))
+
+    return detections
