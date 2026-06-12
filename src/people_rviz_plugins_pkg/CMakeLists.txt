@@ -10,6 +10,7 @@ find_package(people_msgs REQUIRED)
 find_package(pluginlib REQUIRED)
 find_package(rviz_common REQUIRED)
 find_package(rviz_rendering REQUIRED)
+find_package(std_msgs REQUIRED)
 
 set(CMAKE_AUTOMOC ON)
 
@@ -27,6 +28,7 @@ ament_target_dependencies(${PROJECT_NAME}
   pluginlib
   rviz_common
   rviz_rendering
+  std_msgs
 )
 
 pluginlib_export_plugin_description_file(rviz_common plugin_description.xml)
@@ -48,6 +50,7 @@ ament_export_dependencies(
   pluginlib
   rviz_common
   rviz_rendering
+  std_msgs
 )
 
 ament_package()

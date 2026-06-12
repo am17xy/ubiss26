@@ -1,28 +1,28 @@
 """
 people_avoidance_node.py — ROS 2 node that wires the pipeline together.
 
-Data flow (triggered by each incoming /scan message):
-
+Tracking data flow (triggered by each incoming /scan message):
     /scan  ──► detect_legs()      ──► List[LegMeasurement]
                                            │
                                     tracker.update()
                                            │
                                      List[Track]
+
+Control data flow (triggered by each incoming /cmd_vel message):
+    /cmd_vel ──► compute_velocity(latest tracks, nominal cmd, robot pose)
                                            │
-                                  compute_velocity()  ◄──  robot pose (/odom)
-                                           │
-                                        /cmd_vel
+                                     /cmd_vel_safe
 
 The node wires the stages; the stage bodies are stubs until students fill them in.
-With all stubs in place the node publishes a zero Twist on /cmd_vel — safe to run
-from day one without any implementation.
+With all stubs in place the node publishes a zero Twist on /cmd_vel_safe — safe
+to run from day one without any implementation.
 
 Robot pose source
 -----------------
 Pose is read from nav_msgs/Odometry on the `odom_topic` parameter (default: /odom).
 Odometry provides the robot pose in the odom frame, which is also the frame in
-which tracks are maintained — so no additional transform is required for the
-controller.
+which the robot pose is reported. Track messages are stamped with the incoming
+scan frame because detections and tracker state are expressed in the LiDAR frame.
 
 For deployment beyond the simulator (e.g. with SLAM), replace the odometry
 subscription with a TF lookup:
@@ -39,7 +39,8 @@ subscription with a TF lookup:
 ROS 2 Parameters (tune at launch; no code changes required)
 -----------------------------------------------------------
 scan_topic              str    /scan          LaserScan input topic
-cmd_vel_topic           str    /cmd_vel       Twist output topic
+cmd_vel_topic_nom       str    /cmd_vel       Twist nominal input topic
+cmd_vel_topic_safe      str    /cmd_vel_safe  Twist safe output topic
 measurements_topic      str    /detections    PoseArray output topic for raw detections
 tracks_topic            str    /people_tracks PeopleTrack output topic for tracked people
 odom_topic              str    /odom          Odometry pose topic
@@ -78,7 +79,8 @@ class PeopleAvoidanceNode(Node):
 
         # ── Declare all tunable parameters ───────────────────────────────────
         self.declare_parameter('scan_topic',            '/scan')
-        self.declare_parameter('cmd_vel_topic',         '/cmd_vel')
+        self.declare_parameter('cmd_vel_topic_nom',     '/cmd_vel_nom')
+        self.declare_parameter('cmd_vel_topic_safe',    '/cmd_vel')
         self.declare_parameter('measurements_topic',    '/detections')
         self.declare_parameter('tracks_topic',          '/people_tracks')
         self.declare_parameter('odom_topic',            '/odom')
@@ -101,17 +103,19 @@ class PeopleAvoidanceNode(Node):
             max_misses=p['max_misses'],
         )
 
-        # ── Latest robot pose — updated from /odom, consumed on each /scan ───
+        # ── Latest robot pose — updated from /odom, consumed by safety filter ─
         self._robot_x:     float = 0.0
         self._robot_y:     float = 0.0
         self._robot_theta: float = 0.0
+        self._latest_tracks: list[Track] = []
 
         # ── Subscriptions ─────────────────────────────────────────────────────
         self.create_subscription(LaserScan, p['scan_topic'], self._scan_cb, 10)
-        self.create_subscription(Odometry,  p['odom_topic'], self._odom_cb, 10)
+        self.create_subscription(Twist, p['cmd_vel_topic_nom'], self._cmd_vel_cb, 10)
+        self.create_subscription(Odometry, p['odom_topic'], self._odom_cb, 10)
 
         # ── Publisher ─────────────────────────────────────────────────────────
-        self._cmd_pub = self.create_publisher(Twist, p['cmd_vel_topic'], 10)
+        self._cmd_pub = self.create_publisher(Twist, p['cmd_vel_topic_safe'], 10)
         self._measurements_pub = self.create_publisher(
             PoseArray,
             p['measurements_topic'],
@@ -121,7 +125,8 @@ class PeopleAvoidanceNode(Node):
 
         self.get_logger().info(
             f"PeopleAvoidanceNode ready — "
-            f"listening on '{p['scan_topic']}', publishing to '{p['cmd_vel_topic']}'"
+            f"listening on '{p['scan_topic']}' and '{p['cmd_vel_topic_nom']}', "
+            f"publishing to '{p['cmd_vel_topic_safe']}'"
         )
 
     # ── Callbacks ─────────────────────────────────────────────────────────────
@@ -138,7 +143,7 @@ class PeopleAvoidanceNode(Node):
         )
 
     def _scan_cb(self, scan: LaserScan) -> None:
-        """Main pipeline callback — fires on every incoming LaserScan."""
+        """Detection and tracking callback — fires on every incoming LaserScan."""
         p = self._params()
 
         # ── Stage 1: leg detection ────────────────────────────────────────────
@@ -152,12 +157,21 @@ class PeopleAvoidanceNode(Node):
 
         # ── Stage 2: Kalman tracking ──────────────────────────────────────────
         self.tracker.update(measurements)
-        tracks = self.tracker.get_tracks()
-        self._publish_tracks(tracks)
+        self._latest_tracks = list(self.tracker.get_tracks())
+        self._publish_tracks(self._latest_tracks, scan)
 
-        # ── Stage 3: avoidance control ────────────────────────────────────────
+        self.get_logger().debug(
+            f"{len(measurements)} detections  {len(self._latest_tracks)} tracks"
+        )
+
+    def _cmd_vel_cb(self, nominal_cmd: Twist) -> None:
+        """Safety-filter callback — fires on every incoming nominal Twist."""
+        p = self._params()
+
         cmd = compute_velocity(
-            tracks,
+            self._latest_tracks,
+            v_nom=nominal_cmd.linear.x,
+            w_nom=nominal_cmd.angular.z,
             robot_x=self._robot_x,
             robot_y=self._robot_y,
             robot_theta=self._robot_theta,
@@ -169,7 +183,9 @@ class PeopleAvoidanceNode(Node):
         self._cmd_pub.publish(cmd)
 
         self.get_logger().debug(
-            f"{len(measurements)} detections  {len(tracks)} tracks  "
+            f"{len(self._latest_tracks)} tracks  "
+            f"nominal v={nominal_cmd.linear.x:.2f} m/s  "
+            f"ω={nominal_cmd.angular.z:.2f} rad/s  "
             f"→  v={cmd.linear.x:.2f} m/s  ω={cmd.angular.z:.2f} rad/s"
         )
 
@@ -195,9 +211,11 @@ class PeopleAvoidanceNode(Node):
 
         self._measurements_pub.publish(poses)
 
-    def _publish_tracks(self, tracks: Sequence[Track]) -> None:
-        """Publish active tracks as PeopleTrack messages in the odom frame."""
+    def _publish_tracks(self, tracks: Sequence[Track], scan: LaserScan) -> None:
+        """Publish active tracks in the same frame as the source LaserScan."""
         msg = PeopleTracks()
+        msg.header.stamp = scan.header.stamp
+        msg.header.frame_id = scan.header.frame_id or self._params()['laser_frame']
 
         for track in tracks:
             person = PersonTrack()
@@ -234,7 +252,8 @@ class PeopleAvoidanceNode(Node):
     def _params(self) -> dict:
         return {
             'scan_topic':            self.get_parameter('scan_topic').value,
-            'cmd_vel_topic':         self.get_parameter('cmd_vel_topic').value,
+            'cmd_vel_topic_nom':     self.get_parameter('cmd_vel_topic_nom').value,
+            'cmd_vel_topic_safe':    self.get_parameter('cmd_vel_topic_safe').value,
             'measurements_topic':    self.get_parameter('measurements_topic').value,
             'tracks_topic':          self.get_parameter('tracks_topic').value,
             'odom_topic':            self.get_parameter('odom_topic').value,

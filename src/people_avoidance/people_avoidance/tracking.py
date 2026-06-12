@@ -57,7 +57,8 @@ class Track:
     P:        np.ndarray   # shape (4, 4)
     track_id: int
     misses:   int = 0
-
+    hits: int = 1
+    confirmed: bool = False
 
 # ---------------------------------------------------------------------------
 # Kalman tracker
@@ -90,7 +91,7 @@ class KalmanTracker:
         dtype=float,
     )
 
-    def __init__(self, dt: float = 0.1, max_misses: int = 5) -> None:
+    def __init__(self, dt: float = 0.1, min_hits = 3, max_misses: int = 10, min_speed: float = 0.1) -> None:
         """
         Args:
             dt:         Time step between scans (seconds).
@@ -98,18 +99,24 @@ class KalmanTracker:
         """
         self.dt = dt
         self.max_misses = max_misses
+        self.min_hits = min_hits
         self.tracks: List[Track] = []
         self._next_id: int = 0
+        self.min_speed = min_speed
 
         # TODO(student): define the motion-model matrices here.
         #
         # Constant-velocity state transition (F):
         #
-        #     F = [[1, 0, dt,  0],
-        #          [0, 1,  0, dt],
-        #          [0, 0,  1,  0],
-        #          [0, 0,  0,  1]]
-        #
+        self.F = np.array(
+            [[1, 0, dt, 0],
+             [0, 1, 0, dt],
+             [0, 0, 1, 0],
+             [0, 0, 0, 1]],
+            dtype=float,
+        )
+        # self.Q = np.diag([0.05 ** 2, 0.05 ** 2, 0.1 ** 2, 0.1 ** 2])
+        
         # Process noise covariance (Q) — tune experimentally:
         #
         #     A diagonal initialisation is a good starting point:
@@ -120,9 +127,15 @@ class KalmanTracker:
         #     self.F = ...   (shape 4×4)
         #     self.Q = ...   (shape 4×4)
 
-    # ------------------------------------------------------------------
-    # TODO Stage 2a — predict
-    # ------------------------------------------------------------------
+        sigma_pos = 0.1
+        sigma_vel = 0.25
+        dt2 = dt*dt
+        dt3 = dt2*dt
+
+        self.Q = np.array(([[sigma_pos*dt3/3, 0, sigma_pos*dt2/2, 0],
+                            [0, sigma_vel*dt3/3, 0, sigma_vel*dt2/2],
+                            [sigma_pos*dt2/2, 0, sigma_pos*dt, 0],
+                            [0, sigma_vel*dt2/2, 0, sigma_vel*dt]]))
 
     def predict(self) -> None:
         """
@@ -135,13 +148,12 @@ class KalmanTracker:
 
         This is called automatically at the start of every update() cycle.
         """
-        # TODO(student): loop over self.tracks and apply the predict equations.
-        #   Use self.F and self.Q defined in __init__.
-        pass
-
-    # ------------------------------------------------------------------
-    # TODO Stage 2b — data association
-    # ------------------------------------------------------------------
+        F = self.F
+        FT = F.T
+        Q = self.Q
+        for track in self.tracks:
+            track.m = F @ track.m
+            track.P = F @ track.P @ FT + Q
 
     def associate(
         self,
@@ -183,8 +195,35 @@ class KalmanTracker:
 
         If there are no tracks or no measurements, return [].
         """
-        # TODO(student): build cost matrix and run linear_sum_assignment
-        return []
+        if not self.tracks or not measurements:
+            return []
+
+        from scipy.optimize import linear_sum_assignment
+
+        n_tracks = len(self.tracks)
+        n_measurements = len(measurements)
+        costs = np.empty((n_tracks, n_measurements), dtype=float)
+
+        for ti, track in enumerate(self.tracks):
+            predicted_pos = track.m[:2]
+            position_cov = track.P[:2, :2]
+            for mi, meas in enumerate(measurements):
+                innovation = np.array([meas.x, meas.y], dtype=float) - predicted_pos
+                R = np.array(
+                    [[meas.Rxx, meas.Rxy],
+                     [meas.Rxy, meas.Ryy]],
+                    dtype=float,
+                )
+                S = position_cov + R
+                costs[ti, mi] = innovation @ np.linalg.solve(S, innovation)
+
+        track_idxs, meas_idxs = linear_sum_assignment(costs)
+        gate_threshold = 5.991
+        return [
+            (int(ti), int(mi))
+            for ti, mi in zip(track_idxs, meas_idxs)
+            if costs[ti, mi] <= gate_threshold
+        ]
 
     # ------------------------------------------------------------------
     # Internal helpers
@@ -198,7 +237,7 @@ class KalmanTracker:
         #   A common diagonal initialisation:
         #   P0 = diag([Rxx, Ryy, σ_vel², σ_vel²])
         #   using the measurement's own Rxx, Ryy as position uncertainty seeds.
-        P = np.eye(4, dtype=float)   # placeholder — replace in your implementation
+        P = np.eye(4, dtype=float)*0.3   # placeholder — replace in your implementation
 
         self.tracks.append(Track(m=m, P=P, track_id=self._next_id))
         self._next_id += 1
@@ -247,18 +286,45 @@ class KalmanTracker:
         matched_meas_idxs  = {mi for _, mi in assignments}
 
         # TODO(student): step 3 — apply KF update for each (ti, mi) in assignments
+        for ti, mi in assignments:
+
+            z   =  np.array([measurements[mi].x, measurements[mi].y])
+            R   =  np.array([[measurements[mi].Rxx, measurements[mi].Rxy],
+                             [measurements[mi].Rxy, measurements[mi].Ryy]])
+            y   =  z  -  self.H @ self.tracks[ti].m                                     # innovation
+            S   =  self.H  @  self.tracks[ti].P  @  self.H.T  +  R                      # innovation covariance
+            K   =  self.tracks[ti].P  @  self.H.T  @  np.linalg.inv(S)                  # Kalman gain
+            self.tracks[ti].m   =  self.tracks[ti].m  +  K  @  y                        # updated mean
+            self.tracks[ti].P   =  (np.eye(4)  -  K  @  self.H)  @  self.tracks[ti].P   # updated covariance
+                                                                                        # (Joseph form is numerically safer)
+
         # TODO(student): step 4 — update miss counters
+        for i in range(len(self.tracks)):
+            if i not in matched_track_idxs:
+                self.tracks[i].misses += 1
+            else:
+                self.tracks[i].hits += 1
+                self.tracks[i].misses = 0
+
+                speed = np.hypot(self.tracks[i].m[2], self.tracks[i].m[3])
+
+                self.tracks[i].confirmed = True
+
+                # if not self.tracks[i].confirmed:
+                #     if self.tracks[i].hits >= self.min_hits and speed >= self.min_speed:
+                #         self.tracks[i].confirmed = True
+
         # TODO(student): step 5 — spawn tracks for unmatched measurements
-        #   for mi, meas in enumerate(measurements):
-        #       if mi not in matched_meas_idxs:
-        #           self._spawn_track(meas)
+        for mi, meas in enumerate(measurements):
+            if mi not in matched_meas_idxs:
+                self._spawn_track(meas)
+
         # TODO(student): step 6 — prune stale tracks
-        #   self.tracks = [t for t in self.tracks if t.misses <= self.max_misses]
+        self.tracks = [t for t in self.tracks if t.misses <= self.max_misses]
 
     # ------------------------------------------------------------------
     # Read-only access
     # ------------------------------------------------------------------
 
     def get_tracks(self) -> List[Track]:
-        """Return a snapshot of the current active track list."""
-        return list(self.tracks)
+        return [track for track in self.tracks if track.confirmed]

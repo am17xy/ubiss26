@@ -205,17 +205,17 @@ def detect_legs(
         if eigenvalue_1 > 0.0:
             c_shape_score = 1.0 - (eigenvalue_2 / eigenvalue_1)
 
-        has_leg_width = width >= 0.08 and width <= 0.28
+        has_leg_width = width >= 0.08 and width <= 0.3
         has_min_points = segment.shape[0] > 3
         has_circularity = c_shape_score >= 0.4
 
-        if has_leg_width and has_min_points and has_circularity:
+        if has_leg_width and has_min_points: #and has_circularity:
             leg_centroids.append(np.mean(segment, axis=0))
 
     # Single Leg detection #######################################33
 
     detections = []
-    sigma = 0.05
+    sigma = 0.1
 
     for i in range(len(leg_centroids)):
         for j in range(i + 1, len(leg_centroids)):

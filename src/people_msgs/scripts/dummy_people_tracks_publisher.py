@@ -31,6 +31,8 @@ class DummyPeopleTracksPublisher(Node):
     def _publish_tracks(self):
         elapsed = (self.get_clock().now() - self._start_time).nanoseconds * 1.0e-9
         msg = PeopleTracks()
+        msg.header.stamp = self.get_clock().now().to_msg()
+        msg.header.frame_id = 'map'
 
         for person_id in range(4):
             angle = elapsed * self._angular_speed + person_id * math.tau / 4.0
